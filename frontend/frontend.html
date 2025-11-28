@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <title>Leilão Híbrido (REST + SSE)</title>
+    <style>
+        body { font-family: sans-serif; display: grid; grid-template-columns: 1fr 1fr; gap: 20px; padding: 20px; }
+        div { border: 1px solid #ccc; padding: 10px; border-radius: 5px; }
+        h2 { margin-top: 0; }
+        input { display: block; margin-bottom: 10px; width: 95%; }
+        button { margin-right: 5px; }
+        #notificacoes { background: #f4f4f4; height: 400px; overflow-y: scroll; }
+        #leiloes-ativos { background: #eef; height: 400px; overflow-y: scroll; }
+        pre { white-space: pre-wrap; word-wrap: break-word; font-size: 0.9em; }
+        .leilao-item { border-bottom: 1px solid #ddd; padding-bottom: 10px; margin-bottom: 10px; }
+        .leilao-item button { margin-top: 5px; }
+    </style>
+</head>
+<body>
+    <div>
+        <h2>Cliente</h2>
+        <p>Seu ID de Cliente: <b id="client-id-display"></b></p>
+        
+        <h2>Criar Leilão (POST /leilao)</h2>
+        <input type="text" id="nome_produto" placeholder="Nome do Produto" value="Produto X">
+        <input type="text" id="descricao" placeholder="Descrição" value="Descrição Teste">
+        <input type="number" id="valor_inicial" placeholder="Valor Inicial" value="100">
+        
+        <label for="data_inicio_input">Data/Hora de Início:</label>
+        <input type="datetime-local" id="data_inicio_input">
+        
+        <label for="data_fim_input">Data/Hora de Fim:</label>
+        <input type="datetime-local" id="data_fim_input">
+        
+        <button onclick="criarLeilao()">Criar Leilão</button>
+        <button type="button" onclick="consultarLeiloes()">Atualizar Lista de Leilões</button>
+        
+        <hr>
+        
+        <h2>Dar Lance (POST /lance)</h2>
+        <input type="text" id="id_leilao_lance" placeholder="ID do Leilão">
+        <input type="number" id="valor_lance" placeholder="Valor do Lance">
+        <button onclick="darLance()">Dar Lance</button>
+        
+    </div>
+
+    <div>
+        <h2>Leilões Ativos (Consulta REST - GET /leiloes)</h2>
+        <div id="leiloes-ativos"></div>
+    </div>
+
+    <div style="grid-column: 1 / 3;">
+        <h2>Notificações em Tempo Real (via SSE - por Leilão e Pessoal)</h2>
+        <div id="notificacoes"></div>
+    </div>
+
+    <script>
+        const API = "http://localhost:5000";
+        const CLIENT_ID = "client-" + Math.random().toString(36).substring(2, 9);
+        document.getElementById("client-id-display").textContent = CLIENT_ID;
+
+        let conexoesSSE = {};
+        let conexaoPessoalSSE = null;
+
+        // --- FUNÇÕES AUXILIARES ---
+        
+        function logNotificacao(msg, isJson = false) {
+            const div = document.getElementById("notificacoes");
+            const p = document.createElement("pre");
+            try {
+                p.textContent = isJson ? JSON.stringify(JSON.parse(msg), null, 2) : msg;
+            } catch (e) {
+                 p.textContent = msg;
+            }
+            div.appendChild(p);
+            div.scrollTop = div.scrollHeight;
+        }
+        
+        function formatarDataParaBackEnd(data) {
+            const d = new Date(data);
+            const dia = String(d.getDate()).padStart(2, '0');
+            const mes = String(d.getMonth() + 1).padStart(2, '0');
+            const ano = d.getFullYear();
+            const horas = String(d.getHours()).padStart(2, '0');
+            const minutos = String(d.getMinutes()).padStart(2, '0');
+            const segundos = String(d.getSeconds()).padStart(2, '0');
+            return `${dia}/${mes}/${ano} ${horas}:${minutos}:${segundos}`;
+        }
+        
+        // --- SSE PESSOAL (Notificações Privadas) ---
+
+        function escutarNotificacoesPessoais() {
+            if (conexaoPessoalSSE) {
+                return;
+            }
+
+            logNotificacao(`Conectando ao canal pessoal SSE: ${CLIENT_ID}...`);
+            const sse = new EventSource(`${API}/stream?channel=${CLIENT_ID}`);
+            conexaoPessoalSSE = sse;
+
+            sse.onopen = () => logNotificacao(`✅ Canal Pessoal SSE conectado: ${CLIENT_ID}`);
+
+            sse.addEventListener("link_pagamento", event => {
+                const data = JSON.parse(event.data);
+                logNotificacao(
+                    "💰 Link de Pagamento Gerado!\n" +
+                    "Vencedor: " + data.ID_usuario + "\n" +
+                    "Link: " + data.link_pagamento,
+                    false
+                );
+                
+                alert(`Você venceu o leilão ${data.ID_leilao}! Acesse o link de pagamento gerado.`);
+                window.open(data.link_pagamento, '_blank');
+            });
+            
+            sse.addEventListener("status_pagamento", event => {
+                const data = JSON.parse(event.data);
+                const status = data.status.toUpperCase();
+                
+                logNotificacao(
+                    `🔔 Pagamento ${status}!\n` +
+                    "Transação: " + data.ID_transacao + "\n" +
+                    "Leilão ID: " + data.ID_leilao + "\n" +
+                    "Status: " + status,
+                    false
+                );
+                
+                alert(`Notificação: Seu pagamento para o leilão ${data.ID_leilao} foi ${status}!`);
+            });
+
+            sse.onerror = () => {
+                logNotificacao("🚨 Erro no Canal Pessoal SSE. Fechando conexão.");
+                sse.close();
+                conexaoPessoalSSE = null;
+            };
+        }
+
+
+        // --- SSE POR LEILÃO (Notificações Públicas) ---
+
+        function escutarLeilao(idLeilao) {
+            if (conexoesSSE[idLeilao]) {
+                logNotificacao("Já está escutando " + idLeilao);
+                document.getElementById("id_leilao_lance").value = idLeilao;
+                return;
+            }
+
+            logNotificacao(`Conectando ao SSE do leilão ${idLeilao}...`);
+            const sse = new EventSource(`${API}/stream?channel=${idLeilao}`);
+
+            conexoesSSE[idLeilao] = sse;
+            document.getElementById("id_leilao_lance").value = idLeilao;
+
+            consultarLeiloes();
+
+            sse.onopen = () => logNotificacao(`✅ SSE conectado: ${idLeilao}`);
+
+            sse.addEventListener("lance_valido", event => {
+                const data = JSON.parse(event.data);
+                console.log(`[SSE - Lance Válido - Leilão ${idLeilao}]:`, data); 
+                logNotificacao("🔥 Novo lance válido:", true);
+                consultarLeiloes();
+            });
+            
+            sse.addEventListener("leilao_vencedor", event => {
+                const data = JSON.parse(event.data);
+
+                logNotificacao(
+                    "🎉 Leilão Finalizado!\n" +
+                    "ID: " + data.ID_leilao + "\n" +
+                    "Vencedor: " + data.ID_usuario + "\n" +
+                    "Lance Final: " + data.lance,
+                    false
+                );
+
+                consultarLeiloes();
+            });
+
+            sse.addEventListener("lance_invalido", event => {
+                const data = JSON.parse(event.data);
+                console.warn(`[SSE - Lance Inválido - Leilão ${idLeilao}]:`, data);
+                logNotificacao("❌ Lance inválido:", true);
+            });
+            
+            sse.onerror = () => {
+                logNotificacao("🚨 Erro SSE. Fechando conexão " + idLeilao);
+                sse.close();
+                delete conexoesSSE[idLeilao];
+                consultarLeiloes(); 
+            };
+        }
+
+        /* ------------------------------ REST ------------------------------ */
+
+        async function consultarLeiloes() {
+            try {
+                const resp = await fetch(`${API}/leiloes`);
+                const leiloes = await resp.json();
+    
+                const div = document.getElementById("leiloes-ativos");
+                div.innerHTML = "";
+    
+                Object.values(leiloes).forEach(leilao => {
+                    const valorAtual = ('lance' in leilao) 
+                                           ? leilao.lance 
+                                           : leilao.valor;
+    
+                    const bloco = document.createElement("div");
+                    bloco.className = "leilao-item";
+    
+                    bloco.innerHTML = `
+                        <pre>ID: ${leilao.ID}
+Produto: ${leilao.nome}
+Valor Atual: ${valorAtual}
+Fim: ${leilao.data_fim}</pre>
+                    `;
+    
+                    const botao = document.createElement("button");
+    
+                    if (conexoesSSE[leilao.ID]) {
+                        botao.textContent = "Parar de Escutar";
+                        botao.onclick = () => {
+                            conexoesSSE[leilao.ID].close();
+                            delete conexoesSSE[leilao.ID];
+                            logNotificacao(`Desconectado do leilão ${leilao.ID}`);
+                            consultarLeiloes();
+                        };
+                    } else {
+                        botao.textContent = "Escutar Notificações";
+                        botao.onclick = () => escutarLeilao(leilao.ID);
+                    }
+    
+                    bloco.appendChild(botao);
+                    div.appendChild(bloco);
+                });
+            } catch (error) {
+                logNotificacao(`Erro ao consultar leilões: ${error.message}`);
+                console.error("Erro ao consultar leilões:", error);
+            }
+        }
+
+        async function criarLeilao() {
+            const dataInicio = document.getElementById("data_inicio_input").value;
+            const dataFim = document.getElementById("data_fim_input").value;
+            
+            if (!dataInicio || !dataFim) {
+                 logNotificacao("Erro: Preencha as datas de Início e Fim.");
+                 return;
+            }
+
+            const data_inicio_formatada = formatarDataParaBackEnd(dataInicio);
+            const data_fim_formatada = formatarDataParaBackEnd(dataFim);
+
+
+            const pacote = {
+                nome: document.getElementById("nome_produto").value || "Produto Genérico",
+                descricao: document.getElementById("descricao").value || "Descrição Padrão",
+                valor: parseFloat(document.getElementById("valor_inicial").value) || 1.0,
+                data_inicio: data_inicio_formatada,
+                data_fim: data_fim_formatada
+            };
+
+            try {
+                const resp = await fetch(`${API}/leilao`, {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify(pacote)
+                });
+    
+                const data = await resp.json();
+                
+                if (!resp.ok) {
+                    throw new Error(data.error || "Erro desconhecido ao criar leilão.");
+                }
+
+                logNotificacao("✅ Leilão criado. Resposta:", true);
+    
+                consultarLeiloes();
+            } catch (error) {
+                logNotificacao(`Erro ao criar leilão: ${error.message}`);
+                console.error("Erro ao criar leilão:", error);
+            }
+        }
+
+        async function darLance() {
+            const id = document.getElementById("id_leilao_lance").value;
+            const valor = parseFloat(document.getElementById("valor_lance").value);
+            
+            if (!id || isNaN(valor) || valor <= 0) {
+                 logNotificacao("Erro: Preencha um ID de Leilão válido e um Valor de Lance positivo.");
+                 return;
+            }
+
+            if (!conexoesSSE[id]) {
+                escutarLeilao(id);
+            }
+
+            const pacote = {
+                ID_leilao: id,
+                ID_usuario: CLIENT_ID,
+                lance: valor
+            };
+
+            logNotificacao("Enviando lance: " + JSON.stringify(pacote, null, 2));
+
+            try {
+                const resp = await fetch(`${API}/lance`, {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify(pacote)
+                });
+    
+                const data = await resp.json();
+    
+                if (!resp.ok) {
+                    throw new Error(data.error || "Erro ao dar lance.");
+                }
+
+                logNotificacao("🚀 Lance aceito pelo Gateway. Aguardando validação...");
+            } catch (error) {
+                logNotificacao(`Erro ao dar lance: ${error.message}`);
+                console.error("Erro ao dar lance:", error);
+            }
+        }
+
+        function init() {
+            const agora = new Date();
+            const tzOffset = agora.getTimezoneOffset() * 60000;
+
+            document.getElementById('data_inicio_input').value =
+                new Date(agora.getTime() - tzOffset).toISOString().slice(0, 16);
+
+            const fim = new Date(agora.getTime() + 5 * 60000);
+            document.getElementById('data_fim_input').value =
+                new Date(fim.getTime() - tzOffset).toISOString().slice(0, 16);
+
+            consultarLeiloes();
+            escutarNotificacoesPessoais();
+            logNotificacao(`Sessão do cliente iniciada. ID: ${CLIENT_ID}`);
+        }
+        
+        window.onload = init;
+    </script>
+</body>
+</html>
